@@ -91,7 +91,8 @@ function labelFrom(parsed: ParsedLabel, expectedAddress: {
       recipient_name: cleanText(parsed.recipient_name, 120),
       unit_number: cleanText(parsed.unit_number, 30),
       block_name: cleanText(parsed.block_name, 40),
-      carrier: carrierForLabel(parsed.carrier),
+      carrier:
+        carrierForLabel(parsed.carrier) || cleanText(parsed.sender_name, 60),
       tracking_code: cleanText(parsed.tracking_code, 80).replace(/\s+/g, ""),
       destination_cep: destination.cep,
       destination_street: destination.street,

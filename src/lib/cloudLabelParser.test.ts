@@ -245,6 +245,39 @@ describe("parser da extração na nuvem", () => {
     expect(parsed.tracking_code).toBe("");
     expect(parsed.carrier).toBe("");
   });
+
+  it("lê rastreio com hífen no topo e usa nome da loja remetente quando não há transportadora", () => {
+    const etiquetaLoja = [
+      "18-558491642",
+      "DESTINATARIO",
+      "FELIPE CARVALHO",
+      "Rua República do Peru, 250",
+      "Copacabana",
+      "22021040 - Rio de Janeiro - RJ",
+      "APT 403",
+      "REMETENTE",
+      "Maria Pia Casa",
+      "Rua Marginal Emicol, S/N",
+      "Jardim Emicol",
+      "13312820-Itu - SP",
+      "Rod Santos Dumont SP75 KM 23,5",
+      "Volume: 1/1",
+    ].join("\n");
+
+    const parsed = parseLabel(etiquetaLoja);
+
+    expect(parsed.recipient_name).toBe("FELIPE CARVALHO");
+    expect(parsed.unit_number).toBe("403");
+    expect(parsed.destination_cep).toBe("22021-040");
+    expect(parsed.destination_street).toBe("Rua República do Peru");
+    expect(parsed.destination_number).toBe("250");
+    expect(parsed.tracking_code).toBe("18558491642");
+    expect(parsed.carrier).toBe("");
+    expect(parsed.sender_name).toBe("Maria Pia Casa");
+
+    // Celular com DDD (XX-9XXXXXXXX) nunca deve ser confundido com rastreio.
+    expect(parseLabel("21-999887766\nDESTINATARIO\nAna Souza").tracking_code).toBe("");
+  });
 });
 
 describe("regras publicadas no Label Lab", () => {

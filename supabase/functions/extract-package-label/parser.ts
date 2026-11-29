@@ -90,6 +90,23 @@ function findTracking(text: string) {
       }
     }
   }
+
+  // Etiquetas de transportadoras regionais / ERPs frequentemente imprimem o
+  // rastreio isolado em uma linha com hífen (ex.: "18-558491642"). Rejeitamos
+  // CEP (5-3), telefone celular com DDD (2 dígitos + hífen + 9 + 8 dígitos) e
+  // linhas rotuladas como CPF/telefone/pedido.
+  for (const line of lines) {
+    if (nonTrackingLinePattern.test(line)) continue;
+    if (!/^\d{2,4}-\d{6,11}$/.test(line)) continue;
+    if (/^\d{2}-9\d{8}$/.test(line)) continue;
+    const compact = line.replace(/-/g, "");
+    if (compact.length >= 10 && compact.length <= 14) {
+      return {
+        carrier: carrierFromName,
+        code: compact,
+      };
+    }
+  }
   return { carrier: carrierFromName, code: "" };
 }
 
@@ -513,11 +530,54 @@ export function destinationText(text: string) {
   return text;
 }
 
+function cleanSenderCandidate(candidate: string) {
+  const cleaned = candidate
+    .replace(
+      /^.*?(?:remetente|remetent|sender|shipper|ship\s*from|origem|vendedor|emitente|loja)\s*[:-]?\s*/i,
+      "",
+    )
+    .replace(/^\s*(?:raz[aã]o\s+social|nome)\s*[:-]\s*/i, "")
+    .replace(/\s+(?:cnpj|cpf|cep|tel|fone)\b.*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length < 3 || cleaned.length > 60) return "";
+  if (/^\d[\d\s./-]*$/.test(cleaned)) return "";
+  const normalized = normalizeForCheck(cleaned);
+  if (leadingStreetAbbreviation.test(normalized)) return "";
+  if (
+    /\b(?:rua|avenida|alameda|travessa|estrada|rodovia|via|acesso|praca|largo|bairro|cep|apto|apartamento|bloco|complemento|endereco|enderego|volume|danfe|envio|previsto|chave|assinatura|recebedor)\b/.test(
+      normalized,
+    )
+  ) {
+    return "";
+  }
+  if (cityStateLine.test(normalized)) return "";
+  if (!/[A-Za-zÀ-ÿ]{2,}/.test(cleaned)) return "";
+  return cleaned;
+}
+
+/**
+ * Extrai o nome da loja/remetente quando há âncora explícita ("REMETENTE",
+ * "VENDEDOR", "EMITENTE"). Serve de fallback para o campo Empresa quando a
+ * etiqueta não imprime o nome de nenhuma transportadora conhecida.
+ */
+export function findSenderName(text: string) {
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const anchor = lines.findIndex((line) => cepSenderLine.test(line));
+  if (anchor < 0) return "";
+  for (const candidate of lines.slice(anchor, anchor + 3)) {
+    const name = cleanSenderCandidate(candidate);
+    if (name) return name;
+  }
+  return "";
+}
+
 export type ParsedLabel = {
   recipient_name: string;
   unit_number: string;
   block_name: string;
   carrier: string;
+  sender_name?: string;
   tracking_code: string;
   destination_cep: string;
   destination_street: string;
@@ -593,6 +653,7 @@ function parseBuiltInWithMeta(text: string): ParsedLabelWithMeta {
       unit_number: findUnit(destination),
       block_name: findBlock(destination),
       carrier: tracking.carrier,
+      sender_name: findSenderName(text),
       tracking_code: tracking.code,
       destination_cep: cep.value,
       destination_street: findStreet(destination),
