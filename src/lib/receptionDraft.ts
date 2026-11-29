@@ -13,12 +13,17 @@ export type DraftUnit = {
  * Rascunho local do recebimento. Fica apenas no IndexedDB do aparelho e é
  * apagado depois do registro (ou após 24 h). A foto da etiqueta aqui é a já
  * comprimida para leitura; ela nunca vai ao Storage do Supabase.
+ *
+ * A foto é guardada como Blob (o próprio File), não como data URL: converter
+ * em base64 a cada autosave copiava ~1,3 MB de texto a cada 400 ms enquanto o
+ * porteiro digitava. O IndexedDB grava Blob direto e rascunhos antigos em
+ * data URL continuam sendo lidos.
  */
 export type ReceptionDraft = {
   savedAt: number;
   condominiumId: string;
   activeView: DraftView;
-  labelPhoto: string;
+  labelPhoto: string | Blob;
   unitId: string;
   unitCandidates: DraftUnit[];
   /** Opcional para não invalidar rascunhos salvos antes desta versão. */
@@ -39,7 +44,7 @@ export type ReceptionDraft = {
   notifyOnReceive: boolean;
   duplicateWarning: string;
   isDamaged: boolean;
-  damagePhoto: string;
+  damagePhoto: string | Blob;
   collectionBaseId: string;
   collectionSelectionOverride: string[] | null;
   collectionName: string;

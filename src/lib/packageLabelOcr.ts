@@ -23,7 +23,7 @@ type NativeBarcodeDetectorConstructor = {
 export type PreparedPackageImage = {
   /** Cópia reduzida, usada para localizar a etiqueta e ler códigos. */
   preview: HTMLCanvasElement;
-  /** Dimensões na resolução original do arquivo. */
+  /** Dimensões da cópia decodificada (nunca a resolução original do arquivo). */
   width: number;
   height: number;
   dispose(): void;
@@ -201,6 +201,29 @@ export function matchKnownBarcode(values: string[]): KnownBarcodeMatch | null {
   return null;
 }
 
+/**
+ * Fallback para etiquetas de transportadoras desconhecidas: extrai um código de
+ * rastreio de barcode/QR quando o valor é um identificador limpo (8–24
+ * caracteres alfanuméricos com ao menos um dígito), rejeitando URLs, JSON,
+ * chaves de NF-e (44 dígitos), CEPs (8 dígitos) e Order IDs da Amazon.
+ */
+export function extractGenericBarcodeTracking(values: string[]): string {
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      continue;
+    }
+    if (/^\d{3}-\d{7}-\d{7}$/.test(trimmed)) continue;
+    const compact = trimmed.replace(/[\s-]/g, "").toUpperCase();
+    if (/^\d{8}$/.test(compact) || /^\d{44}$/.test(compact)) continue;
+    if (/^(?=[A-Z0-9]{8,24}$)(?=[A-Z0-9]*\d)[A-Z0-9]+$/.test(compact)) {
+      return compact;
+    }
+  }
+  return "";
+}
+
 export function detectDeliveryCompany(
   value: string,
   rules: LabelLabRules | null = getActiveLabelRules(),
@@ -285,28 +308,29 @@ function rotateCanvas(source: HTMLCanvasElement, degrees: number) {
 
 async function loadImageSource(file: File, maxWidth?: number) {
   if (typeof createImageBitmap === "function") {
-    let bitmap: ImageBitmap;
     try {
       // Decodificar já reduzido evita manter o bitmap inteiro do celular
-      // (4000x3000 ≈ 48 MB) na memória só para desenhar num canvas de 1280 px.
-      // Quando só resizeWidth é passado, a altura acompanha a proporção.
-      bitmap =
+      // (4000x3000 ≈ 48 MB; 50 MP ≈ 200 MB) na memória só para desenhar num
+      // canvas pequeno. Quando só resizeWidth é passado, a altura acompanha a
+      // proporção. Este é o único caminho seguro: se o WebView não souber
+      // redimensionar, caímos para o <img> abaixo em vez de decodificar a foto
+      // inteira — era essa segunda tentativa que matava a aba do porteiro.
+      const bitmap =
         maxWidth && maxWidth > 0
           ? await createImageBitmap(file, {
               resizeWidth: maxWidth,
               resizeQuality: "high",
             })
           : await createImageBitmap(file);
+      return {
+        element: bitmap as CanvasImageSource,
+        width: bitmap.width,
+        height: bitmap.height,
+        dispose: () => bitmap.close(),
+      };
     } catch {
-      // WebView antigo sem opções de redimensionamento: decodifica inteiro.
-      bitmap = await createImageBitmap(file);
+      // Sem suporte a redimensionar na decodificação: segue para o <img>.
     }
-    return {
-      element: bitmap as CanvasImageSource,
-      width: bitmap.width,
-      height: bitmap.height,
-      dispose: () => bitmap.close(),
-    };
   }
 
   const image = new Image();
@@ -325,10 +349,19 @@ async function loadImageSource(file: File, maxWidth?: number) {
   };
 }
 
+/**
+ * Cópia reduzida da foto para localizar a etiqueta e ler o código de barras.
+ *
+ * O limite é obrigatório: a foto original do celular nunca é decodificada em
+ * tamanho cheio. Decodificar 50 MP em RGBA custa ~200 MB e o Android encerra a
+ * aba antes do resultado — era a causa do "memória insuficiente" depois da foto.
+ */
 export async function preparePackageImage(
   file: File,
+  options: { maxDimension?: number } = {},
 ): Promise<PreparedPackageImage> {
-  const source = await loadImageSource(file);
+  const limit = options.maxDimension ?? previewDimension;
+  const source = await loadImageSource(file, limit);
   const { width, height } = source;
 
   const previewScale = Math.min(
@@ -369,7 +402,12 @@ export type CompressedPackagePhoto = {
 
 /** Lado maior da foto enviada à Vision API. */
 const aiImageLongEdge = 1280;
-const aiImageQuality = 0.8;
+/**
+ * 0.8 gerava etiquetas de 300–500 KB. Em 3G/4G fraco de garagem o envio sozinho
+ * consumia os 9 s do prazo do celular e a leitura "falhava" sem a nuvem ter
+ * errado nada. 0.75 corta ~20% dos bytes sem prejudicar o texto.
+ */
+const aiImageQuality = 0.75;
 
 function canvasToBlob(
   canvas: HTMLCanvasElement,
@@ -417,12 +455,10 @@ export async function compressPackagePhoto(
 ): Promise<CompressedPackagePhoto> {
   const longEdge = options.longEdge ?? aiImageLongEdge;
   const quality = options.quality ?? aiImageQuality;
-  // Fotos pequenas não cabem mais de 1 MB e decodificar inteira é mais barato
-  // do que redimensionar — evita ampliar uma imagem já menor que o alvo.
-  const source = await loadImageSource(
-    file,
-    file.size > 800_000 ? longEdge : undefined,
-  );
+  // Sempre decodificando reduzido: mesmo uma foto "pequena" em bytes pode ter
+  // 12 MP, e decodificar inteira só para desenhar 1280 px era desperdício de
+  // memória no aparelho do porteiro.
+  const source = await loadImageSource(file, longEdge);
   let canvas: HTMLCanvasElement | null = null;
   try {
     const scale = Math.min(
@@ -525,6 +561,8 @@ export type AiLabelExtractionInput<
   units: T[];
   blocks: B[];
   residents: R[];
+  /** Bloco da portaria independente em serviço (modo per_block). */
+  currentBlockId?: string | null;
   /** Limite curto: o porteiro está com o pacote na mão. */
   timeoutMs?: number;
 };
@@ -628,21 +666,54 @@ export function findAiBlockId<B extends AiLabelBlock>(
   );
 }
 
+export type PortariaBlockMismatch = {
+  targetBlockId: string;
+  targetBlockName: string;
+  currentBlockName: string;
+};
+
+/**
+ * Em condomínios com portarias independentes por bloco, detecta quando a
+ * etiqueta indica explicitamente outro bloco do mesmo condomínio.
+ */
+export function checkPortariaBlockMismatch<B extends AiLabelBlock>(
+  blockName: string,
+  blocks: B[],
+  currentBlockId: string | null | undefined,
+): PortariaBlockMismatch | null {
+  if (!currentBlockId || !blockName.trim()) return null;
+  const targetBlockId = findAiBlockId(blockName, blocks);
+  if (!targetBlockId || targetBlockId === currentBlockId) return null;
+  const targetBlock = blocks.find((block) => block.id === targetBlockId);
+  const currentBlock = blocks.find((block) => block.id === currentBlockId);
+  return {
+    targetBlockId,
+    targetBlockName: targetBlock?.name || blockName.trim(),
+    currentBlockName: currentBlock?.name || "portaria atual",
+  };
+}
+
 /**
  * Casa a unidade devolvida pela IA com o cadastro local. A IA lê "APTO 901" ou
  * "Bloco B, 102"; o banco guarda "901" e "Bloco B". A comparação é por chaves
  * normalizadas, e o bloco restringe a busca para não pegar a unidade 901 de
- * outra torre.
+ * outra torre. Em portaria independente (`currentBlockId`), se a etiqueta
+ * indicar outro bloco, nunca faz fallback para as unidades da portaria atual.
  */
 export function matchAiUnits<T extends AiLabelUnit>(
   label: AiPackageLabel,
   units: T[],
   blocks: AiLabelBlock[],
   residents: AiLabelResident[],
+  currentBlockId?: string | null,
 ) {
   const blockId = label.blockName
     ? findAiBlockId(label.blockName, blocks)
     : "";
+
+  if (currentBlockId && blockId && blockId !== currentBlockId) {
+    return [];
+  }
 
   const scoped = blockId
     ? units.filter((unit) => unit.block_id === blockId)
@@ -695,7 +766,13 @@ export async function extractPackageLabelWithAi<
   input: AiLabelExtractionInput<T, B, R>,
 ): Promise<AiLabelExtraction<T>> {
   const startedAt = performance.now();
-  const timeoutMs = input.timeoutMs ?? 9000;
+  /**
+   * O servidor tem orçamento de 8,5 s (Vision + regras). Com 9 s o celular
+   * desistia antes do servidor responder quando o envio da foto demorava —
+   * e aí caía no leitor local no pior momento. 15 s dá folga para o envio em
+   * rede fraca sem deixar o porteiro esperando indefinidamente.
+   */
+  const timeoutMs = input.timeoutMs ?? 15000;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const invocation = input.client.functions.invoke("extract-package-label", {
@@ -749,6 +826,7 @@ export async function extractPackageLabelWithAi<
       input.units,
       input.blocks,
       input.residents,
+      input.currentBlockId,
     );
 
     return {

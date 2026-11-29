@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  cleanRecipient,
   destinationText,
   parseLabel,
 } from "../../supabase/functions/extract-package-label/parser";
@@ -161,6 +162,88 @@ describe("parser da extração na nuvem", () => {
     expect(jadlog.carrier).toBe("Jadlog");
     expect(mercadoLivre.carrier).toBe("Mercado Livre");
     expect(totalExpress.carrier).toBe("Total Express");
+  });
+
+  it("não pega rua ou CEP do remetente na Amazon fora de Cajamar", () => {
+    const amazonBetim = [
+      "1.2 KG",
+      "Av. das Industrias 500",
+      "Distrito Industrial Paulo Camilo",
+      "Betim MG 32669-500",
+      "BR",
+      "MARIANA OLIVEIRA SANTOS",
+      "Rua Barata Ribeiro 100",
+      "Apto 402 Copacabana",
+      "Rio de Janeiro RJ 22040002 Brazil",
+      "R 22040002",
+      "TBR512345678",
+    ].join("\n");
+
+    const parsed = parseLabel(amazonBetim);
+
+    expect(parsed.recipient_name).toBe("MARIANA OLIVEIRA SANTOS");
+    expect(parsed.destination_cep).toBe("22040-002");
+    expect(parsed.destination_street).toBe("Rua Barata Ribeiro");
+    expect(parsed.destination_number).toBe("100");
+    expect(parsed.unit_number).toBe("402");
+  });
+
+  it("mantém o CEP do destinatário na Shopee mesmo se o OCR perder DESTINATÁRIO e REMETENTE", () => {
+    const shopeeSemCabecalhos = shopeeLabel
+      .replace("DESTINATARIO\n", "")
+      .replace("REMETENTE\n", "");
+
+    const parsed = parseLabel(shopeeSemCabecalhos);
+
+    expect(parsed.destination_cep).toBe("22421-022");
+    expect(parsed.recipient_name).toBe("Gabriella Bomtempo Freire");
+  });
+
+  it("rejeita letras estranhas de OCR e abreviações de rua como nome de destinatário", () => {
+    expect(cleanRecipient("Av. Paulista")).toBe("");
+    expect(cleanRecipient("R. das Flores")).toBe("");
+    expect(cleanRecipient("Rod. Presidente Dutra")).toBe("");
+    expect(cleanRecipient("IlI lll")).toBe("");
+    expect(cleanRecipient("|| |||")).toBe("");
+    expect(cleanRecipient("aBc XyZ")).toBe("");
+    expect(cleanRecipient("FRJ SRJ")).toBe("");
+    expect(cleanRecipient("Karolina Costa")).toBe("Karolina Costa");
+  });
+
+  it("lê destinatário no Mercado Livre mesmo com ruído em 'Endereço:'", () => {
+    const mlComRuido = [
+      "IlI lll",
+      "Av. das Americas 500",
+      "Karolina Costa (KAROLFEITAL)",
+      "Enderego: Praia Botafogo 428, Botafogo",
+      "CEP: 22260040",
+      "Complemento: 307",
+    ].join("\n");
+
+    const parsed = parseLabel(mlComRuido);
+
+    expect(parsed.recipient_name).toBe("Karolina Costa");
+    expect(parsed.unit_number).toBe("307");
+    expect(parsed.destination_cep).toBe("22260-040");
+    expect(parsed.destination_number).toBe("428");
+  });
+
+  it("não captura CPF ou telefone como rastreio em etiqueta desconhecida", () => {
+    const desconhecida = [
+      "DESTINATARIO",
+      "Carlos Eduardo Lima",
+      "Rua das Laranjeiras 200, Apto 501",
+      "CEP: 22240-003",
+      "CPF: 12345678901",
+      "Telefone: 21999887766",
+    ].join("\n");
+
+    const parsed = parseLabel(desconhecida);
+
+    expect(parsed.recipient_name).toBe("Carlos Eduardo Lima");
+    expect(parsed.unit_number).toBe("501");
+    expect(parsed.tracking_code).toBe("");
+    expect(parsed.carrier).toBe("");
   });
 });
 

@@ -42,6 +42,30 @@ describe("decisão determinística de endereço (Gemini)", () => {
     ).toBe("mismatch");
   });
 
+  it("bloqueia quando o CEP é igual mas o número do imóvel é diferente", () => {
+    const status = decideAddressStatus(
+      { cep: "22041-050", street: "Rua Barata Ribeiro", number: "120" },
+      { cep: "22041-050", street: "Rua Barata Ribeiro", address_number: "100" },
+    );
+    expect(status).toBe("mismatch");
+    expect(
+      buildAddressReason(
+        status,
+        { cep: "22041-050", number: "120" },
+        { cep: "22041-050", address_number: "100" },
+      ),
+    ).toContain("120");
+  });
+
+  it("confirma quando CEP e número do imóvel conferem", () => {
+    expect(
+      decideAddressStatus(
+        { cep: "22041-050", street: "Rua Barata Ribeiro", number: "100" },
+        { cep: "22041-050", street: "Rua Barata Ribeiro", address_number: "100" },
+      ),
+    ).toBe("verified");
+  });
+
   it("não inventa veredito com leitura incompleta", () => {
     expect(decideAddressStatus({}, { cep: "22050002" })).toBe("unknown");
     expect(

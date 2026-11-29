@@ -15,10 +15,8 @@ function respond(body: Record<string, unknown>, status = 200) {
   });
 }
 
-const EVOLUTION_API_URL =
-  Deno.env.get("EVOLUTION_API_URL") || "https://evolution.henriquedejesus.dev";
-const EVOLUTION_API_KEY =
-  Deno.env.get("EVOLUTION_API_KEY") || "evo_key_condo_98a7fbc3829104ad8ef4129e7102cba3";
+const EVOLUTION_API_URL = Deno.env.get("EVOLUTION_API_URL");
+const EVOLUTION_API_KEY = Deno.env.get("EVOLUTION_API_KEY");
 
 function instanceNameFor(condominiumId: string) {
   return `condo_${condominiumId.replace(/-/g, "")}`;
@@ -41,6 +39,17 @@ Deno.serve(async (req) => {
 
   if (!supabaseUrl || !supabaseServiceKey) {
     return respond({ error: "Configuração do servidor incompleta." }, 500);
+  }
+
+  if (!EVOLUTION_API_URL || !EVOLUTION_API_KEY) {
+    return respond(
+      {
+        error:
+          "Configure EVOLUTION_API_URL e EVOLUTION_API_KEY nos segredos do Supabase.",
+        fallback: true,
+      },
+      500,
+    );
   }
 
   const token = authHeader.replace(/^Bearer\s+/i, "");
@@ -150,6 +159,26 @@ Deno.serve(async (req) => {
   }
 
   const condominiumId = notification.condominium_id;
+  if (!condominiumId) {
+    console.error("Notificação sem condomínio; envio automático abortado.");
+    await adminClient.rpc("update_package_notification_status", {
+      p_notification_id: targetNotificationId,
+      p_status: "failed",
+      p_provider_message_id: null,
+      p_error: "Notificação sem condomínio. Envio automático abortado.",
+    });
+    return respond(
+      {
+        success: false,
+        status: "failed",
+        error: "Notificação sem condomínio. Envio automático abortado.",
+        fallback: true,
+      },
+      400,
+    );
+  }
+  // Nunca derivar a instância de outro campo: o número que envia deve ser
+  // sempre o do condomínio dono da encomenda.
   const instance = instanceNameFor(condominiumId);
 
   // Normaliza o número do morador (deve ter 55 e apenas dígitos)

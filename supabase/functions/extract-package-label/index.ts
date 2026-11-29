@@ -5,7 +5,11 @@ import { carrierForLabel } from "./carrier.ts";
 import { grounded } from "./grounding.ts";
 import { readWithGemini } from "./gemini.ts";
 import { aiFields, interpretWithGroq } from "./groq.ts";
-import { parseLabel, type ParsedLabel } from "./parser.ts";
+import {
+  cleanRecipient,
+  parseLabelWithMeta,
+  type ParsedLabel,
+} from "./parser.ts";
 import { readLabelText, visionConfig, visionConfigDebug } from "./vision.ts";
 
 type ExtractLabelRequest = {
@@ -56,9 +60,9 @@ const acceptedMimeTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
 // etiqueta: é engano do cliente ou tentativa de abuso.
 const maximumBase64Length = 2_800_000;
 const requestTimeoutMs = 15_000;
-// O cliente espera no máximo 9 s. O orçamento de 8,5 s é medido desde o início
-// da requisição: se a Vision consumir quase tudo, a IA é pulada e devolvemos o
-// que as regras encontraram em vez de estourar o timeout do celular.
+// O cliente espera até 15 s. O orçamento de 8,5 s é medido desde o início da
+// requisição: se a Vision consumir quase tudo, a IA é pulada e devolvemos o
+// que as regras encontraram, em vez de estourar o prazo do celular.
 const visionTimeoutMs = 6_500;
 const requestBudgetMs = 8_500;
 const groqMaxTimeoutMs = 3_000;
@@ -273,19 +277,21 @@ Deno.serve(async (request: Request) => {
   // Rastreio e transportadora ficam aqui para sempre — o LLM erra esses dois
   // campos e não é determinístico.
   const activeRules = await activeRulesPromise;
-  const rules = parseLabel(ocrText, activeRules);
+  const { parsed: rules, confident } = parseLabelWithMeta(ocrText, activeRules);
   const groqKey = (Deno.env.get("GROQ_API_KEY") ?? "").trim();
   const remainingMs = requestBudgetMs - (Date.now() - requestStartedAt);
-  // A IA entra só quando falta campo. Um CEP divergente é decisão determinística:
-  // chamar o LLM só porque o endereço é de outro prédio custava ~2 s e não
-  // mudava o resultado — o endereço nunca é decidido pela IA.
+  // A IA entra quando falta campo OU quando destinatário/CEP foram lidos sem
+  // âncora forte (ex.: Amazon ou etiqueta desconhecida com mais de um CEP).
+  // A decisão final de endereço continua 100% determinística em address.ts.
   const needsAi =
     ocrText.length >= 20 &&
     Boolean(groqKey) &&
     remainingMs >= 800 &&
     (!rules.recipient_name ||
+      !confident.recipient_name ||
       !rules.unit_number ||
       !rules.destination_cep ||
+      !confident.destination_cep ||
       !rules.destination_street ||
       !rules.destination_number);
 
@@ -311,10 +317,14 @@ Deno.serve(async (request: Request) => {
     if (ai.fields) {
       const accepted: string[] = [];
       for (const field of aiFields) {
-        // A IA só preenche lacuna. Se o parser já leu o campo, substituí-lo
-        // permitia que "via de acesso norte km" virasse o nome do morador.
-        if (rules[field]) continue;
-        const value = ai.fields[field];
+        const allowOverride =
+          !rules[field] ||
+          (field === "recipient_name" && !confident.recipient_name) ||
+          (field === "destination_cep" && !confident.destination_cep);
+        if (!allowOverride) continue;
+        const rawValue = ai.fields[field];
+        const value =
+          field === "recipient_name" ? cleanRecipient(rawValue) : rawValue;
         if (value && grounded(field, value, ocrText) !== false) {
           final[field] = value;
           accepted.push(field);

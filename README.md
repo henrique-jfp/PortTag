@@ -206,15 +206,17 @@ supabase functions deploy <nome>
 | `admin-label-lab` | true | Central do Label Lab no Super Admin |
 | `manage-porter` | true | Cria/gerencia acesso de porteiro |
 | `manage-manager` | true | Cria/gerencia acesso de síndico |
-| `manage-condominium-whatsapp` | true | Conecta/desconecta a instância Evolution e envia teste |
+| `manage-condominium-whatsapp` | true | Cria/configura a instância, solicita o QR e envia teste |
+| `whatsapp-webhook` | false | Recebe `QRCODE_UPDATED`/`CONNECTION_UPDATE` da Evolution; autentica por `x-webhook-secret` |
 | `send-package-notification` | true | Envia o aviso automático pela Evolution |
 | `cleanup-package-receipts` | false | Limpa fotos de avaria vencidas; autentica por `x-cron-secret` |
 
 Segredos esperados: `GROQ_API_KEY`, `VISION_SERVICE_ACCOUNT_JSON` (ou
 `VISION_API_KEY`), `LABEL_LAB_SECRET`, `PACKAGE_PHOTO_CLEANUP_SECRET`,
-`EVOLUTION_API_URL` e `EVOLUTION_API_KEY`. Defina-os com
-`supabase secrets set` e **republique** as funções que os usam.
-`service_role` fica apenas dentro das Edge Functions.
+`EVOLUTION_API_URL`, `EVOLUTION_API_KEY` e `WHATSAPP_WEBHOOK_SECRET`. Defina-os
+com `supabase secrets set` e **republique** as funções que os usam.
+`service_role` fica apenas dentro das Edge Functions. O passo a passo do
+WhatsApp está em `supabase/RECEBIMENTO.md` e em `docs/WHATSAPP-PRODUCAO.md`.
 
 ### Agendamentos
 
@@ -410,9 +412,10 @@ controle-encomendas/
 
 - O isolamento entre condomínios depende das policies RLS e das funções
   `security definer` das migrations. Não confie apenas na interface.
-- As Edge Functions de WhatsApp têm um valor de fallback embutido para
-  `EVOLUTION_API_URL`/`EVOLUTION_API_KEY`. Configure os dois segredos e remova
-  esses fallbacks antes de abrir o repositório.
+- As Edge Functions de WhatsApp não têm credencial embutida: sem os segredos
+  `EVOLUTION_API_URL`, `EVOLUTION_API_KEY` e `WHATSAPP_WEBHOOK_SECRET` elas
+  respondem com erro. O webhook da Evolution exige o cabeçalho
+  `x-webhook-secret`.
 - A foto da etiqueta não é guardada; a foto de avaria tem prazo curto e
   finalidade específica.
 - A assinatura do morador só é visível às contas autorizadas do condomínio e é

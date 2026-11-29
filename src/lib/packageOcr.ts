@@ -548,6 +548,24 @@ export function verifyPackageDestinationAddress(
   };
 
   if (hasExpectedCep && postalCodeMatched) {
+    const hasExpectedNumber = numberTokens(address.address_number).length > 0;
+    const destinationHasNumberedStreetLine =
+      signals.destinationFound &&
+      splitLines(destinationText).some(
+        (line) => hasAddressTypeToken(line) && /\d/.test(line),
+      );
+    if (
+      hasExpectedNumber &&
+      destinationHasNumberedStreetLine &&
+      !numberMatches(destinationText, address.address_number)
+    ) {
+      return {
+        status: "mismatch",
+        message:
+          "Mesmo CEP do condomínio, mas o número do imóvel na etiqueta não confere. O recebimento foi bloqueado.",
+        signals,
+      };
+    }
     return {
       status: "verified",
       message: "CEP do condomínio lido na etiqueta. Endereço de destino confirmado.",

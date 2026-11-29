@@ -45,11 +45,24 @@ function verify(
   return verifyPackageDestinationAddress({ recognizedText, address });
 }
 
+const amazonAddress: PackageDestinationAddress = {
+  cep: "22031-040",
+  street: "Praca Edmundo Bittencourt",
+  address_number: "15",
+};
+
 describe("etiqueta da Amazon", () => {
-  it("confirma pelo CEP mesmo sem o cabeçalho DESTINATÁRIO", () => {
-    const result = verify(amazonLabel("22031040"));
+  it("confirma pelo CEP e número mesmo sem o cabeçalho DESTINATÁRIO", () => {
+    const result = verify(amazonLabel("22031040"), amazonAddress);
 
     expect(result.status).toBe("verified");
+  });
+
+  it("bloqueia mesmo CEP quando o número do prédio é diferente", () => {
+    const result = verify(amazonLabel("22031040"), casteloBranco);
+
+    expect(result.status).toBe("mismatch");
+    expect(result.message).toContain("número do imóvel");
   });
 
   it("lê o destinatário sem cabeçalho", () => {

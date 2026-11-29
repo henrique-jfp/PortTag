@@ -293,6 +293,56 @@
    `supabase secrets set OCR_ENGINE=gemini GEMINI_API_KEY=...` e depois remova a
    flag. A chave `service_role` não deve ser adicionada ao frontend.
 
+### WhatsApp automático (Evolution API)
+
+A integração usa uma instância por condomínio (`condo_<uuid sem hífens>`) e
+duas funções. O QR Code pode chegar na resposta do `instance/connect` ou, nas
+versões recentes da Evolution, somente pelo evento `QRCODE_UPDATED`. Por isso
+a função `manage-condominium-whatsapp` configura o webhook e a função
+`whatsapp-webhook` grava o QR e o estado no banco.
+
+1. Defina os segredos (nunca commite esses valores):
+
+   ```powershell
+   supabase secrets set EVOLUTION_API_URL="https://evolution.henriquedejesus.dev"
+   supabase secrets set EVOLUTION_API_KEY="SUA_CHAVE_GLOBAL_DA_EVOLUTION"
+   $webhookSecret = -join ((48..57) + (97..122) | Get-Random -Count 40 | ForEach-Object {[char]$_})
+   supabase secrets set WHATSAPP_WEBHOOK_SECRET="$webhookSecret"
+   ```
+
+   Guarde `$webhookSecret` em cofre fora do repositório. Ele é enviado
+   automaticamente como cabeçalho `x-webhook-secret` quando a interface pede
+   para conectar; não precisa configurá-lo manualmente na Evolution.
+
+2. Publique as duas funções. `config.toml` já marca `whatsapp-webhook` com
+   `verify_jwt = false`:
+
+   ```powershell
+   supabase functions deploy manage-condominium-whatsapp
+   supabase functions deploy whatsapp-webhook
+   supabase functions deploy send-package-notification
+   ```
+
+3. No `manager.html`, abra **WhatsApp** e clique em **Conectar WhatsApp**. A
+   tela mostra o QR (ou o código de pareamento) e atualiza sozinha a cada 5 s.
+   O botão **Gerar novo QR Code** continua disponível enquanto estiver em
+   **Aguardando conexão**.
+
+4. Para conferir fora da interface, com a chave global da Evolution:
+
+   ```powershell
+   curl.exe -H "apikey: SUA_CHAVE_GLOBAL_DA_EVOLUTION" `
+     "https://evolution.henriquedejesus.dev/instance/fetchInstances"
+   ```
+
+   O estado da instância deve sair de `close`/`connecting` para `open`. Se
+   `/instance/connect/{instancia}` responder `{"count":0}` e o estado ficar em
+   `close`, o QR não está sendo gerado pelo servidor: veja os logs da Evolution
+   e `docs/WHATSAPP-PRODUCAO.md`.
+
+Sem WhatsApp conectado o sistema continua funcionando: os avisos caem no
+canal manual `wa.me`, sem custo por mensagem.
+
 ## Criar os acessos
 
 - **Síndico:** no app Super Admin, abra a seção **Criar síndico**, selecione o

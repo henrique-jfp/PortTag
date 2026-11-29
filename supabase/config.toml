@@ -28,6 +28,9 @@ verify_jwt = true
 [functions.manage-condominium-whatsapp]
 verify_jwt = true
 
+[functions.whatsapp-webhook]
+verify_jwt = false
+
 [functions.send-package-notification]
 verify_jwt = true
 

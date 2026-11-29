@@ -379,14 +379,26 @@ A seção mostra o status da instância do condomínio:
 
 ### 9.1 Conectar
 
-1. Clique em **Conectar WhatsApp**.
-2. Abra o WhatsApp do celular da portaria → **Aparelhos conectados** →
-   **Conectar dispositivo**.
-3. Escaneie o QR Code.
-4. Quando o status mudar para **Conectado**, envie uma **mensagem de teste** para
+1. Informe o **número do chip da portaria** (com DDD, com ou sem DDI 55) e clique
+   em **Conectar WhatsApp**. O status passa a **Aguardando conexão**.
+2. Aguarde alguns segundos: o código de pareamento (ou o QR Code) aparece
+   sozinho, sem precisar recarregar a página.
+3. Abra o WhatsApp do chip da portaria → **Aparelhos conectados** →
+   **Conectar dispositivo** → **Conectar com número de telefone**.
+4. Informe o código de pareamento exibido, ou escaneie o QR Code se ele aparecer.
+5. Quando o status mudar para **Conectado**, envie uma **mensagem de teste** para
    um número conhecido.
 
-O QR Code é temporal. Se expirar, clique em **Gerar novo QR Code**.
+O número do chip é salvo apenas na instância deste condomínio. Se você deixar o
+campo vazio, o sistema tenta o QR Code como antes. O código/QR é temporal: se
+expirar, clique em **Gerar novo QR Code**. Enquanto a conexão não é concluída,
+os avisos continuam sendo enviados manualmente pelo link `wa.me`.
+
+> **Estado atual da instalação (27/11/2026):** o servidor Evolution ainda não
+> entrega o QR. Foi publicado o fluxo de pareamento pelo número do chip, mas ele
+> **ainda não foi testado com um chip real**. Assim que um número for vinculado
+> com sucesso, este aviso deve ser removido e o diagnóstico atualizado em
+> `docs/WHATSAPP-PRODUCAO.md`. Até lá, use o aviso manual.
 
 ### 9.2 Desconectar
 
@@ -408,6 +420,12 @@ O modo manual (`wa.me`) não tem custo por mensagem: abre a conversa no WhatsApp
 do aparelho. O modo automático depende da Evolution API e do número conectado.
 Não prometa “WhatsApp ilimitado”: a disponibilidade depende do provedor e do
 número.
+
+Cada condomínio usa uma instância própria (`condo_<uuid>`) e, portanto, deve
+vincular seu próprio chip. O envio automático escolhe a instância a partir do
+condomínio da encomenda: com 5 condomínios e 5 chips, um aviso do prédio A nunca
+usa o chip do prédio B. Se o condomínio não estiver conectado, o sistema cai para
+o link manual em vez de usar o número de outro condomínio.
 
 ---
 

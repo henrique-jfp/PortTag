@@ -705,6 +705,15 @@
   font-size: 0.8rem;
 }
 
+.manager-whatsapp-hint {
+  margin: 0.5rem 0;
+  padding: 0.6rem 0.75rem;
+  border-radius: 0.5rem;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 0.85rem;
+}
+
 .manager-whatsapp-actions {
   display: flex;
   flex-direction: column;

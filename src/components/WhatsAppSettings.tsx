@@ -9,7 +9,32 @@ type InstanceInfo = {
   configured: boolean;
   instance: string;
   qrCode?: string | null;
+  pairingCode?: string | null;
+  message?: string | null;
+  webhookConfigured?: boolean;
 };
+
+/** Extrai a mensagem que a Edge Function devolveu, inclusive em respostas 4xx/5xx. */
+async function readFunctionError(error: unknown, data: unknown): Promise<string> {
+  const body = data as { error?: unknown } | null;
+  if (typeof body?.error === "string" && body.error.trim()) return body.error;
+
+  const context = (error as { context?: unknown } | null)?.context;
+  if (context && typeof (context as Response).clone === "function") {
+    try {
+      const parsed = (await (context as Response).clone().json()) as {
+        error?: unknown;
+      };
+      if (typeof parsed?.error === "string" && parsed.error.trim()) {
+        return parsed.error;
+      }
+    } catch {
+      // Corpo não é JSON: usa a mensagem do SDK.
+    }
+  }
+
+  return error instanceof Error ? error.message : "Falha ao consultar o servidor.";
+}
 
 export function WhatsAppSettings({
   condominiumId,
@@ -19,8 +44,11 @@ export function WhatsAppSettings({
   const [loading, setLoading] = useState(true);
   const [info, setInfo] = useState<InstanceInfo | null>(null);
   const [qrCode, setQrCode] = useState<string | null>(null);
+  const [pairingCode, setPairingCode] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+  const [notice, setNotice] = useState("");
+  const [chipPhone, setChipPhone] = useState("");
   const [testPhone, setTestPhone] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [sending, setSending] = useState(false);
@@ -35,12 +63,24 @@ export function WhatsAppSettings({
         { body: { action: "status", condominiumId } },
       );
       if (fnErr) {
-        setError(fnErr.message);
+        setError(await readFunctionError(fnErr, data));
         return;
       }
-      setInfo(data as InstanceInfo);
-      if ((data as InstanceInfo)?.status === "connected") {
+      const result = data as InstanceInfo;
+      setInfo(result);
+      if (result.status === "connected") {
         setQrCode(null);
+        setPairingCode(null);
+        setNotice("");
+        setPolling(false);
+      } else if (result.status === "connecting") {
+        // O QR pode ter chegado pelo webhook depois do clique em conectar.
+        if (result.qrCode) setQrCode(result.qrCode);
+        if (result.pairingCode) setPairingCode(result.pairingCode);
+        setPolling(true);
+      } else {
+        setQrCode(null);
+        setPairingCode(null);
         setPolling(false);
       }
     } catch (err) {
@@ -55,22 +95,35 @@ export function WhatsAppSettings({
   async function connect() {
     setError("");
     setSuccess("");
+    setNotice("");
     setConnecting(true);
     try {
       const { data, error: fnErr } = await supabase.functions.invoke(
         "manage-condominium-whatsapp",
-        { body: { action: "connect", condominiumId } },
+        {
+          body: {
+            action: "connect",
+            condominiumId,
+            phoneNumber: chipPhone || undefined,
+          },
+        },
       );
       if (fnErr) {
-        setError(fnErr.message);
+        setError(await readFunctionError(fnErr, data));
         return;
       }
       const result = data as InstanceInfo;
       setInfo(result);
-      if (result.qrCode) {
-        setQrCode(result.qrCode);
-        setPolling(true);
+      setQrCode(result.qrCode ?? null);
+      setPairingCode(result.pairingCode ?? null);
+      setNotice(result.message ?? "");
+      if (result.webhookConfigured === false) {
+        setNotice(
+          "Não foi possível configurar o webhook da Evolution; o QR pode não aparecer. Verifique os logs da Evolution API.",
+        );
       }
+      // Mesmo sem QR na resposta, o webhook pode entregá-lo nos segundos seguintes.
+      setPolling(true);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Falha ao conectar.",
@@ -84,17 +137,19 @@ export function WhatsAppSettings({
     if (!confirm("Desconectar o WhatsApp da portaria? O envio automático será desativado.")) return;
     setError("");
     setSuccess("");
+    setNotice("");
     try {
       const { data, error: fnErr } = await supabase.functions.invoke(
         "manage-condominium-whatsapp",
         { body: { action: "disconnect", condominiumId } },
       );
       if (fnErr) {
-        setError(fnErr.message);
+        setError(await readFunctionError(fnErr, data));
         return;
       }
       setInfo(data as InstanceInfo);
       setQrCode(null);
+      setPairingCode(null);
       setPolling(false);
       setSuccess("WhatsApp desconectado.");
     } catch (err) {
@@ -124,7 +179,7 @@ export function WhatsAppSettings({
         },
       );
       if (fnErr) {
-        setError(fnErr.message);
+        setError(await readFunctionError(fnErr, data));
         return;
       }
       if ((data as { success: boolean })?.success) {
@@ -146,7 +201,7 @@ export function WhatsAppSettings({
     void fetchStatus();
   }, [condominiumId]);
 
-  // Polling durante QR Code
+  // Polling durante a geração do QR Code.
   useEffect(() => {
     if (!polling) return;
     const interval = setInterval(() => {
@@ -174,6 +229,9 @@ export function WhatsAppSettings({
 
       {error && <p className="porter-error">{error}</p>}
       {success && <p className="porter-success">{success}</p>}
+      {notice && status === "connecting" && (
+        <p className="manager-whatsapp-hint">{notice}</p>
+      )}
 
       <div className="manager-whatsapp-status">
         {status === "connected" ? (
@@ -191,7 +249,10 @@ export function WhatsAppSettings({
             <span className="manager-whatsapp-badge manager-whatsapp-connecting">
               <QrCode size={14} /> Aguardando conexão...
             </span>
-            <p>Escaneie o QR Code abaixo com o WhatsApp do celular da portaria.</p>
+            <p>
+              Escaneie o QR Code abaixo ou informe o código de pareamento no
+              WhatsApp do celular da portaria.
+            </p>
           </>
         ) : (
           <>
@@ -216,17 +277,39 @@ export function WhatsAppSettings({
         </div>
       )}
 
+      {pairingCode && status === "connecting" && (
+        <div className="manager-whatsapp-qr">
+          <p>
+            Código de pareamento: <strong>{pairingCode}</strong>
+          </p>
+          <small>
+            No WhatsApp: Aparelhos conectados → Conectar dispositivo → Conectar com número de telefone
+          </small>
+        </div>
+      )}
+
       <div className="manager-whatsapp-actions">
         {status === "disconnected" && (
-          <button
-            type="button"
-            className="manager-primary-button"
-            onClick={() => void connect()}
-            disabled={connecting}
-          >
-            <QrCode size={16} />
-            {connecting ? "Gerando QR Code..." : "Conectar WhatsApp"}
-          </button>
+          <>
+            <div className="manager-whatsapp-test">
+              <input
+                type="tel"
+                placeholder="Número do chip (ex: 21999999999)"
+                value={chipPhone}
+                onChange={(e) => setChipPhone(e.target.value)}
+                title="Com número, a Evolution gera código de pareamento; sem número, tenta QR Code."
+              />
+            </div>
+            <button
+              type="button"
+              className="manager-primary-button"
+              onClick={() => void connect()}
+              disabled={connecting}
+            >
+              <QrCode size={16} />
+              {connecting ? "Gerando conexão..." : "Conectar WhatsApp"}
+            </button>
+          </>
         )}
 
         {status === "connected" && (
@@ -258,7 +341,7 @@ export function WhatsAppSettings({
           </>
         )}
 
-        {status === "connecting" && !qrCode && (
+        {status === "connecting" && (
           <button
             type="button"
             className="manager-primary-button"

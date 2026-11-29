@@ -64,14 +64,20 @@ export function decideAddressStatus(
 ): AddressStatus {
   const expectedCep = normalizeCep(expected.cep);
   const labelCep = normalizeCep(destination.cep);
+  const expectedNumber = normalizeNumber(expected.address_number);
+  const labelNumber = normalizeNumber(destination.number);
   if (expectedCep && labelCep) {
-    return expectedCep === labelCep ? "verified" : "mismatch";
+    if (expectedCep !== labelCep) return "mismatch";
+    // Vários prédios da mesma rua compartilham o mesmo CEP. Quando o número
+    // do imóvel foi lido na etiqueta e difere do condomínio, é outro prédio.
+    if (expectedNumber && labelNumber && expectedNumber !== labelNumber) {
+      return "mismatch";
+    }
+    return "verified";
   }
 
   const expectedStreet = normalizeText(expected.street);
   const labelStreet = normalizeText(destination.street);
-  const expectedNumber = normalizeNumber(expected.address_number);
-  const labelNumber = normalizeNumber(destination.number);
   if (expectedStreet && labelStreet && expectedNumber && labelNumber) {
     return expectedStreet === labelStreet && expectedNumber === labelNumber
       ? "verified"
@@ -88,11 +94,29 @@ export function buildAddressReason(
 ) {
   const labelCep = formatCep(destination.cep);
   const expectedCep = formatCep(expected.cep);
+  const expectedNumber = normalizeNumber(expected.address_number);
+  const labelNumber = normalizeNumber(destination.number);
 
   if (status === "verified") {
-    return `CEP da etiqueta ${labelCep} confere com o cadastrado ${expectedCep}.`;
+    if (labelCep && expectedNumber && labelNumber && expectedNumber === labelNumber) {
+      return `CEP (${labelCep}) e número (${String(destination.number).trim()}) conferem com o condomínio.`;
+    }
+    if (labelCep) {
+      return `CEP da etiqueta ${labelCep} confere com o cadastrado ${expectedCep}.`;
+    }
+    return "Logradouro e número da etiqueta conferem com o condomínio.";
   }
   if (status === "mismatch") {
+    if (
+      labelCep &&
+      expectedCep &&
+      labelCep === expectedCep &&
+      expectedNumber &&
+      labelNumber &&
+      expectedNumber !== labelNumber
+    ) {
+      return `Mesmo CEP (${labelCep}), mas o número da etiqueta (${String(destination.number).trim()}) difere do condomínio (${String(expected.address_number).trim()}). Confira fisicamente.`;
+    }
     return `CEP da etiqueta ${labelCep || "ilegível"} difere do cadastrado ${expectedCep || "não informado"}.`;
   }
   return "CEP, logradouro ou número da etiqueta não foram lidos por completo; confira fisicamente.";

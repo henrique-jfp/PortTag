@@ -41,8 +41,10 @@ import {
 import {
   barcodeOnlyLabelRead,
   buildLabelDiagnostics,
+  checkPortariaBlockMismatch,
   compressPackagePhoto,
   detectDeliveryCompany,
+  extractGenericBarcodeTracking,
   extractPackageLabelWithAi,
   extractTrackingCode,
   findAiBlockId,
@@ -75,10 +77,10 @@ import {
   type LabelSampleInput,
 } from "../lib/labelLabCollection";
 import { loadActiveLabelRules } from "../lib/labelLabActiveRules";
+import { PorterCameraCapture } from "../components/porter/PorterCameraCapture";
 import {
   clearReceptionDraft,
   dataUrlToFile,
-  fileToDataUrl,
   hasReceptionDraftContent,
   loadReceptionDraft,
   saveReceptionDraft,
@@ -223,29 +225,45 @@ function getPorterViewFromLocation(): PorterView {
 }
 
 const DEVICE_RESOURCE_MESSAGE =
-  "O aparelho ficou sem memória/espaço para processar a foto. Libere espaço, feche outros aplicativos e tente novamente. As encomendas já salvas no lote não foram perdidas.";
+  "O aparelho ficou sem memória para processar a foto. Feche outros aplicativos e tente de novo. As encomendas já salvas no lote não foram perdidas.";
+const STORAGE_FULL_MESSAGE =
+  "O aparelho está sem espaço para guardar a foto. Libere espaço no celular e tente de novo. As encomendas já salvas no lote não foram perdidas.";
 
-function isDeviceResourceError(error: unknown) {
-  const message =
-    error instanceof Error
-      ? `${error.name} ${error.message}`
-      : typeof error === "object" && error !== null
-        ? `${"name" in error ? String(error.name) : ""} ${
-            "message" in error ? String(error.message) : ""
-          }`
-        : String(error ?? "");
-  // A câmera e o navegador falam em "espaço/storage". Nenhum dos dois quer
-  // dizer que o celular está sem espaço de armazenamento — mostrar essa
-  // mensagem engana o porteiro.
-  return /quota|out of memory|memory|mem[oó]ria|alloc|storage|armazenamento|insufficient space|no space|not enough (storage|space)|falta de espaço|sem espaço|espaço insuficiente|espaço disponível/i.test(
-    message,
+function errorText(error: unknown) {
+  return error instanceof Error
+    ? `${error.name} ${error.message}`
+    : typeof error === "object" && error !== null
+      ? `${"name" in error ? String(error.name) : ""} ${
+          "message" in error ? String(error.message) : ""
+        }`
+      : String(error ?? "");
+}
+
+/** Falta de memória de verdade: o renderer foi encerrado ao alocar a imagem. */
+function isOutOfMemoryError(error: unknown) {
+  return /out of memory|outofmemory|memory|mem[oó]ria|alloc|heap|insufficient memory/i.test(
+    errorText(error),
   );
 }
 
+/** Falta de espaço em disco/cota do navegador. Não é falta de memória. */
+function isStorageFullError(error: unknown) {
+  return /quota|storage|armazenamento|insufficient space|no space|not enough (storage|space)|falta de espaço|sem espaço|espaço insuficiente|espaço disponível/i.test(
+    errorText(error),
+  );
+}
+
+/**
+ * Erros em que repetir a leitura só piora: o aparelho não tem recurso para
+ * concluir. Nunca use isto para decidir a mensagem — só para parar de tentar.
+ */
+function isDeviceResourceError(error: unknown) {
+  return isOutOfMemoryError(error) || isStorageFullError(error);
+}
+
 function friendlyError(error: unknown, fallback: string) {
-  if (isDeviceResourceError(error)) {
-    return DEVICE_RESOURCE_MESSAGE;
-  }
+  if (isOutOfMemoryError(error)) return DEVICE_RESOURCE_MESSAGE;
+  if (isStorageFullError(error)) return STORAGE_FULL_MESSAGE;
   return error instanceof Error && error.message.trim()
     ? `${fallback} ${error.message}`
     : fallback;
@@ -273,6 +291,16 @@ function defaultAddressMessage(status: "verified" | "mismatch" | "unknown") {
     return "A etiqueta indica um endereço diferente deste condomínio. Confira fisicamente antes de registrar.";
   }
   return "Não foi possível confirmar o endereço automaticamente; confira na etiqueta antes de salvar.";
+}
+
+/**
+ * Rascunhos gravados antes desta versão guardam a foto em data URL; os novos
+ * guardam o Blob direto. Os dois formatos precisam reabrir.
+ */
+async function draftPhotoToFile(photo: string | Blob, name: string) {
+  if (typeof photo === "string") return dataUrlToFile(photo, name);
+  if (photo instanceof File) return photo;
+  return new File([photo], name, { type: photo.type || "image/jpeg" });
 }
 
 /**
@@ -530,6 +558,7 @@ type LabelReadContext = {
   units: Unit[];
   blocks: Block[];
   residents: AuthorizedResident[];
+  currentBlockId?: string | null;
   onProgress?: (message: string) => void;
   /**
    * Chamado depois do OCR com uma amostra elegível. Não altera o rascunho, o
@@ -541,6 +570,12 @@ type LabelReadContext = {
   ) => void;
   /** Prazo da chamada de IA. A rajada usa mais tempo que o recebimento isolado. */
   timeoutMs?: number;
+  /**
+   * Linha de diagnóstico exibida no painel de leitura. Não é mensagem de
+   * progresso: serve para o suporte saber onde a foto parou (compressão,
+   * envio, nuvem ou código de barras) sem precisar de logcat.
+   */
+  onLog?: (line: string) => void;
 };
 
 function draftFromAi(
@@ -549,25 +584,37 @@ function draftFromAi(
   file: File,
   source: File,
   blocks: Block[],
+  currentBlockId?: string | null,
 ): PackageDraft {
   const detectedRecipient = ai.recipientName.trim();
   const barcodeMatch = matchKnownBarcode(barcodeValues);
   const localCode =
     barcodeValues.map((value) => extractTrackingCode(value)).find(Boolean) ?? "";
+  const genericBarcodeCode = extractGenericBarcodeTracking(barcodeValues);
   // Código de barras lido na foto original vence a IA quando bate com um
-  // formato conhecido; sem correspondência, mantém a ordem anterior.
-  const code = barcodeMatch?.code || ai.trackingCode || localCode;
+  // formato conhecido; para transportadoras desconhecidas, o código genérico
+  // do barcode/QR serve de fallback se o OCR não trouxe rastreio.
+  const code =
+    barcodeMatch?.code || ai.trackingCode || localCode || genericBarcodeCode;
   const carrier =
     barcodeMatch?.carrier ||
     ai.carrier ||
     detectDeliveryCompany(`${barcodeValues.join("\n")}\n${code}`);
 
+  const blockMismatch = checkPortariaBlockMismatch(
+    ai.blockName,
+    blocks,
+    currentBlockId,
+  );
+
   // Quando a etiqueta traz o bloco, ele desempata apartamentos repetidos em
-  // torres diferentes e passa a valer também no seletor da tela.
-  const blockId = findAiBlockId(ai.blockName, blocks);
-  let unitId = ai.unitId;
+  // torres diferentes e passa a valer também no seletor da tela. Em portaria
+  // independente, se o bloco da etiqueta for outro, nunca seleciona unidade.
+  const blockId = blockMismatch ? "" : findAiBlockId(ai.blockName, blocks);
+  const unitCandidates = blockMismatch ? [] : ai.unitCandidates;
+  let unitId = blockMismatch ? "" : ai.unitId;
   if (!unitId && blockId) {
-    const inBlock = ai.unitCandidates.filter(
+    const inBlock = unitCandidates.filter(
       (unit) => unit.block_id === blockId,
     );
     if (inBlock.length === 1) unitId = inBlock[0].id;
@@ -621,13 +668,28 @@ function draftFromAi(
     ai.addressStatus === "verified" ? "endereço" : "",
   ].filter(Boolean);
 
+  const blockMismatchMessage = blockMismatch
+    ? `Esta etiqueta indica ${blockMismatch.targetBlockName}, mas você está na portaria de ${blockMismatch.currentBlockName}. Não receba aqui — encaminhe para a portaria correta.`
+    : "";
+
+  const addressVerification: PackageAddressVerification = blockMismatch
+    ? {
+        status: "mismatch",
+        message: blockMismatchMessage,
+      }
+    : {
+        status: ai.addressStatus,
+        message: ai.addressReason || defaultAddressMessage(ai.addressStatus),
+      };
+
   // A etiqueta pode indicar um número que não existe no cadastro (ou que
   // aparece em mais de uma unidade). Nesse caso o campo não pode ser preenchido
   // sozinho — mas o porteiro precisa saber qual número foi lido.
-  const unitHint =
-    ai.unitNumber && !unitId && ai.unitCandidates.length === 0
+  const unitHint = blockMismatch
+    ? ` ${blockMismatchMessage}`
+    : ai.unitNumber && !unitId && unitCandidates.length === 0
       ? ` A etiqueta indica a unidade ${ai.unitNumber}, que não está no cadastro deste condomínio; selecione o apartamento manualmente.`
-      : ai.unitNumber && !unitId && ai.unitCandidates.length > 1
+      : ai.unitNumber && !unitId && unitCandidates.length > 1
         ? ` A etiqueta indica a unidade ${ai.unitNumber}; escolha entre as sugestões acima.`
         : "";
   const readMessage = detectedFields.length
@@ -638,7 +700,7 @@ function draftFromAi(
     source,
     file,
     unitId,
-    unitCandidates: ai.unitCandidates,
+    unitCandidates,
     readUnitNumber: ai.unitNumber,
     blockId,
     readBlockName: ai.blockName,
@@ -647,10 +709,7 @@ function draftFromAi(
     company: carrier,
     deliveryPerson: "",
     trackingCode: code,
-    addressVerification: {
-      status: ai.addressStatus,
-      message: ai.addressReason || defaultAddressMessage(ai.addressStatus),
-    },
+    addressVerification,
     labelRead: {
       text: transcript,
       numericText: ai.destinationCep,
@@ -679,6 +738,7 @@ function draftFromBarcodeOnly(
   const code =
     barcodeMatch?.code ||
     label.barcodeValues.map((value) => extractTrackingCode(value)).find(Boolean) ||
+    extractGenericBarcodeTracking(label.barcodeValues) ||
     "";
   const detectedCompany =
     barcodeMatch?.carrier ||
@@ -774,8 +834,8 @@ async function readLabelFromPhoto(
   };
 
   // A foto original só precisa ser decodificada de novo para o código de
-  // barras. Quando a nuvem devolve rastreio e transportadora, esse segundo
-  // bitmap (dezenas de MB) nunca era usado — e derrubava o WebView.
+  // barras. Quando a nuvem devolve rastreio, esse segundo bitmap nunca era
+  // usado — e era ele que estourava a memória do WebView.
   const preparedFor = async () => {
     preparedRef.current ??= await preparePackageImage(image);
     return preparedRef.current;
@@ -783,6 +843,7 @@ async function readLabelFromPhoto(
 
   try {
 
+    const cloudStartedAt = monotonicNow();
     const aiResult = await settled(
       extractPackageLabelWithAi({
         client: supabase,
@@ -797,19 +858,28 @@ async function readLabelFromPhoto(
         units: ctx.units,
         blocks: ctx.blocks,
         residents: ctx.residents,
+        currentBlockId: ctx.currentBlockId,
         timeoutMs: ctx.timeoutMs,
       }),
     );
+    const cloudMs = Math.round(monotonicNow() - cloudStartedAt);
+    if (aiResult.ok) {
+      ctx.onLog?.(`nuvem ok em ${cloudMs} ms (${aiResult.value.diagnostics?.engine ?? "vision"})`);
+    } else {
+      const reason =
+        aiResult.error instanceof Error ? aiResult.error.message : String(aiResult.error);
+      ctx.onLog?.(`nuvem falhou em ${cloudMs} ms: ${reason.slice(0, 120)}`);
+    }
 
-    // O leitor de barras aloca buffers do tamanho da foto. Se a Vision já
-    // trouxe rastreio e transportadora, decodificar a foto original não
-    // acrescenta nada e só consome memória do WebView.
+    // O leitor de barras roda quando falta o rastreio ou quando a
+    // transportadora não foi identificada (etiqueta desconhecida).
     const needsBarcode =
       !aiResult.ok || !aiResult.value.trackingCode || !aiResult.value.carrier;
+    if (needsBarcode) ctx.onLog?.("lendo código de barras na cópia reduzida");
     const barcodeValues = needsBarcode
-      ? await readPackageCodes((await preparedFor()).preview).catch(
-          () => [] as string[],
-        )
+      ? await preparedFor()
+          .then((prepared) => readPackageCodes(prepared.preview))
+          .catch(() => [] as string[])
       : [];
 
     if (aiResult.ok) {
@@ -832,7 +902,14 @@ async function readLabelFromPhoto(
         aiError: ai.diagnostics?.aiError,
         aiSkipped: ai.diagnostics?.aiSkipped,
       });
-      return draftFromAi(ai, barcodeValues, compressed.file, image, ctx.blocks);
+      return draftFromAi(
+        ai,
+        barcodeValues,
+        compressed.file,
+        image,
+        ctx.blocks,
+        ctx.currentBlockId,
+      );
     }
 
     const detail =
@@ -975,6 +1052,10 @@ export function PorterReception() {
   const damageInput = useRef<HTMLInputElement>(null);
   const bulkInput = useRef<HTMLInputElement>(null);
   const burstInput = useRef<HTMLInputElement>(null);
+  // Câmera do próprio app: evita mandar a aba para segundo plano (o Android
+  // encerrava o PWA e o app "reiniciava" ao voltar da câmera do sistema).
+  const [cameraOpen, setCameraOpen] = useState(false);
+  const cameraTarget = useRef<"single" | "burst">("single");
   const signatureCanvas = useRef<HTMLCanvasElement>(null);
   const signatureHasInk = useRef(false);
   const hasInternalHistory = useRef(false);
@@ -1930,13 +2011,44 @@ export function PorterReception() {
     setCollectionName(packageRecord.resident_name ?? "");
   }
 
+  function canUseInAppCamera() {
+    return (
+      window.isSecureContext &&
+      typeof navigator.mediaDevices?.getUserMedia === "function"
+    );
+  }
+
+  /**
+   * Preferimos a câmera do app: a aba continua em primeiro plano e o quadro já
+   * sai reduzido, sem arquivo de 12/50 MP. Se o aparelho não permitir, o
+   * caminho antigo (câmera do sistema) continua valendo.
+   */
   function openCamera() {
     if (condominiumAccessBlocked) {
       setSupportNoticeOpen(true);
       return;
     }
     setPageError("");
+    cameraTarget.current = "single";
+    if (canUseInAppCamera()) {
+      setCameraOpen(true);
+      return;
+    }
     imageInput.current?.click();
+  }
+
+  function handleCameraFallback(message: string) {
+    setCameraOpen(false);
+    setPageError(message);
+    if (cameraTarget.current === "burst") burstInput.current?.click();
+    else imageInput.current?.click();
+  }
+
+  function handleCameraCapture(file: File) {
+    const target = cameraTarget.current;
+    setCameraOpen(false);
+    if (target === "burst") void processBurstPhoto(file);
+    else void processPhoto(file);
   }
 
   async function showUnitDetails(unit: Unit) {
@@ -2161,7 +2273,8 @@ export function PorterReception() {
       savedAt: Date.now(),
       condominiumId: account.condominium_id,
       activeView: view,
-      labelPhoto: file ? await fileToDataUrl(file) : "",
+      // O File já é um Blob: o IndexedDB grava direto, sem passar por base64.
+      labelPhoto: file ?? "",
       unitId,
       unitCandidates: unitCandidates as DraftUnit[],
       readUnitNumber,
@@ -2180,7 +2293,7 @@ export function PorterReception() {
       notifyOnReceive,
       duplicateWarning,
       isDamaged,
-      damagePhoto: damageFile ? await fileToDataUrl(damageFile) : "",
+      damagePhoto: damageFile ?? "",
       collectionBaseId,
       collectionSelectionOverride,
       collectionName,
@@ -2239,16 +2352,24 @@ export function PorterReception() {
 
     if (draft.labelPhoto) {
       try {
-        setFile(await dataUrlToFile(draft.labelPhoto, "etiqueta.jpg"));
-        setPreviewUrl(draft.labelPhoto);
+        setFile(await draftPhotoToFile(draft.labelPhoto, "etiqueta.jpg"));
+        setPreviewUrl(
+          typeof draft.labelPhoto === "string"
+            ? draft.labelPhoto
+            : URL.createObjectURL(draft.labelPhoto),
+        );
       } catch {
         // Sem foto não há prévia, mas os campos preenchidos são preservados.
       }
     }
     if (draft.damagePhoto) {
       try {
-        setDamageFile(await dataUrlToFile(draft.damagePhoto, "avaria.jpg"));
-        setDamagePreviewUrl(draft.damagePhoto);
+        setDamageFile(await draftPhotoToFile(draft.damagePhoto, "avaria.jpg"));
+        setDamagePreviewUrl(
+          typeof draft.damagePhoto === "string"
+            ? draft.damagePhoto
+            : URL.createObjectURL(draft.damagePhoto),
+        );
       } catch {
         // A foto da avaria pode ser refeita sem perder o restante.
       }
@@ -2283,7 +2404,7 @@ export function PorterReception() {
     if (!account) return;
     const draft = await buildCurrentDraft();
     if (!draft) return;
-    draft.labelPhoto = await fileToDataUrl(photo);
+    draft.labelPhoto = photo;
     draft.unitId = "";
     draft.unitCandidates = [];
     draft.recipientName = "";
@@ -2329,7 +2450,13 @@ export function PorterReception() {
 
     let compressed: Awaited<ReturnType<typeof compressPackagePhoto>>;
     try {
+      logRead(`foto original: ${Math.round(image.size / 1024)} KB`);
       compressed = await compressPackagePhoto(image);
+      logRead(
+        `preparada ${compressed.width}×${compressed.height} · ${Math.round(
+          compressed.file.size / 1024,
+        )} KB para envio`,
+      );
     } catch (error) {
       if (requestId === readRequestId.current) {
         setIsReading(false);
@@ -2357,6 +2484,7 @@ export function PorterReception() {
           units,
           blocks,
           residents: authorizedResidents,
+          currentBlockId,
           onProgress: (message) => {
             if (requestId === readRequestId.current) {
               setOcrMessage(message);
@@ -2364,6 +2492,7 @@ export function PorterReception() {
             }
           },
           onSample: collectLabelSampleInBackground,
+          onLog: logRead,
         },
         { compressed },
       );
@@ -2371,7 +2500,7 @@ export function PorterReception() {
       applyDraftToForm(draft, URL.createObjectURL(draft.file));
       logRead("leitura concluída");
       if (isDeviceResourceError(draft.labelRead?.error)) {
-        setPageError(DEVICE_RESOURCE_MESSAGE);
+        setPageError(friendlyError(draft.labelRead?.error, ""));
         clearPreviewUrl();
         setFile(null);
       }
@@ -2596,9 +2725,14 @@ export function PorterReception() {
     setBurstStage("ready");
   }
 
-  /** O clique do botão abre a câmera nativa de dentro do gesto do usuário. */
+  /** O clique do botão abre a câmera dentro do gesto do usuário. */
   function openBurstCamera() {
     setPageError("");
+    cameraTarget.current = "burst";
+    if (canUseInAppCamera()) {
+      setCameraOpen(true);
+      return;
+    }
     burstInput.current?.click();
   }
 
@@ -2634,8 +2768,10 @@ export function PorterReception() {
         units,
         blocks,
         residents: authorizedResidents,
+        currentBlockId,
         onProgress: (message: string) => setBurstMessage(message),
         onSample: collectLabelSampleInBackground,
+        onLog: logRead,
         timeoutMs: 20000,
       };
       let draft = await readLabelFromPhoto(image, readContext);
@@ -2654,7 +2790,9 @@ export function PorterReception() {
         });
       }
       if (isDeviceResourceError(draft.labelRead?.error)) {
-        setPageError(DEVICE_RESOURCE_MESSAGE);
+        setPageError(
+          friendlyError(draft.labelRead?.error, "O aparelho não conseguiu processar a foto."),
+        );
         setBurstStage("ready");
         return;
       }
@@ -3157,8 +3295,10 @@ export function PorterReception() {
         units,
         blocks,
         residents: authorizedResidents,
+        currentBlockId,
         onProgress: (message) => patchBulkItem(item.id, { message }),
         onSample: collectLabelSampleInBackground,
+        onLog: logRead,
       });
     } catch (error) {
       patchBulkItem(item.id, {
@@ -3177,7 +3317,10 @@ export function PorterReception() {
       patchBulkItem(item.id, {
         status: "error",
         draft,
-        message: DEVICE_RESOURCE_MESSAGE,
+        message: friendlyError(
+          draft.labelRead?.error,
+          "O aparelho não conseguiu processar a foto.",
+        ),
       });
       return;
     }
@@ -4078,6 +4221,13 @@ export function PorterReception() {
 
   return (
     <main className="porter-shell">
+      {cameraOpen && (
+        <PorterCameraCapture
+          onCapture={handleCameraCapture}
+          onClose={() => setCameraOpen(false)}
+          onFallback={handleCameraFallback}
+        />
+      )}
       <header className="porter-header">
         <div>
           <span>{condominium.name}</span>
@@ -4256,8 +4406,9 @@ export function PorterReception() {
                     <span>Tirar foto</span>
                   </button>
                   <p className="field-hint">
-                    Na câmera, toque na etiqueta para focar e segure firme. Lente
-                    limpa e boa luz evitam leitura embaçada.
+                    Enquadre a etiqueta inteira, com boa luz e a lente limpa.
+                    Segure firme: foto tremida é a maior causa de leitura
+                    incompleta.
                   </p>
                   {!units.length && (
                     <p className="porter-error">

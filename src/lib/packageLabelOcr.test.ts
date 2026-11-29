@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { emptyLabelLabRules } from "./labelLabRules";
 import {
+  checkPortariaBlockMismatch,
   detectDeliveryCompany,
+  extractGenericBarcodeTracking,
   extractTrackingCode,
   findAiBlockId,
   matchAiUnits,
@@ -176,5 +178,47 @@ describe("associação da unidade lida com o cadastro", () => {
     expect(findAiBlockId("BLOCO B", blocks)).toBe("b2");
     expect(findAiBlockId("Bl. 1", blocks)).toBe("b1");
     expect(findAiBlockId("Torre inexistente", blocks)).toBe("");
+  });
+
+  it("bloqueia pacote do Bloco 2 na portaria independente do Bloco 1 mesmo com apto igual", () => {
+    const blocks = [
+      { id: "b1", name: "Bloco 1" },
+      { id: "b2", name: "Bloco 2" },
+    ];
+    const portariaBloco1Units = [
+      { id: "u307-b1", unit_number: "307", block_id: "b1" },
+    ];
+
+    expect(
+      matchAiUnits(
+        labelWithUnit("307", "Bloco 2"),
+        portariaBloco1Units,
+        blocks,
+        [],
+        "b1",
+      ),
+    ).toEqual([]);
+
+    expect(checkPortariaBlockMismatch("Bloco 2", blocks, "b1")).toEqual({
+      targetBlockId: "b2",
+      targetBlockName: "Bloco 2",
+      currentBlockName: "Bloco 1",
+    });
+    expect(checkPortariaBlockMismatch("Bloco 1", blocks, "b1")).toBeNull();
+  });
+
+  it("extrai rastreio genérico de código de barras para transportadora desconhecida", () => {
+    expect(extractGenericBarcodeTracking(["LOG2026998877"])).toBe(
+      "LOG2026998877",
+    );
+    expect(
+      extractGenericBarcodeTracking([
+        "https://rastreio.exemplo/123",
+        '{"id":"48020049204"}',
+        "22040002",
+        "352609331160930001735500200000094741847931271",
+        "702-5292765-3347456",
+      ]),
+    ).toBe("");
   });
 });
