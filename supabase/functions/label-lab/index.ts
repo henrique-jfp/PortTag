@@ -3,7 +3,11 @@ import { buildAddressReason, decideAddressStatus } from "../extract-package-labe
 import { carrierForLabel } from "../extract-package-label/carrier.ts";
 import { grounded } from "../extract-package-label/grounding.ts";
 import { aiFields, interpretWithGroq } from "../extract-package-label/groq.ts";
-import { parseLabel, type ParsedLabel } from "../extract-package-label/parser.ts";
+import {
+  cleanRecipient,
+  parseLabelWithMeta,
+  type ParsedLabel,
+} from "../extract-package-label/parser.ts";
 import { readLabelText, visionConfig, visionConfigDebug } from "../extract-package-label/vision.ts";
 
 /**
@@ -231,15 +235,18 @@ async function analyzeImage(
     // A Análise da Central usa exatamente as regras que estão valendo no
     // recebimento; a RPC é pública e tem fallback para o parser embutido.
     const activeRules = await fetchActiveLabelRules();
-    const rules = parseLabel(ocrText, activeRules);
+    const { parsed: rules, confident } = parseLabelWithMeta(ocrText, activeRules);
 
     const needsAi =
       ocrText.length >= 20 &&
       Boolean(options.groqKey) &&
       (!rules.recipient_name ||
+        !confident.recipient_name ||
         !rules.unit_number ||
         !rules.destination_cep ||
-        !rules.destination_street);
+        !confident.destination_cep ||
+        !rules.destination_street ||
+        !rules.destination_number);
 
     const final: ParsedLabel = { ...rules };
     const aiUsed: string[] = [];
@@ -254,7 +261,14 @@ async function analyzeImage(
       aiMs = ai.durationMs;
       if (ai.fields) {
         for (const field of aiFields) {
-          const value = ai.fields[field];
+          const allowOverride =
+            !rules[field] ||
+            (field === "recipient_name" && !confident.recipient_name) ||
+            (field === "destination_cep" && !confident.destination_cep);
+          if (!allowOverride) continue;
+          const rawValue = ai.fields[field];
+          const value =
+            field === "recipient_name" ? cleanRecipient(rawValue) : rawValue;
           if (value && grounded(field, value, ocrText) !== false) {
             final[field] = value;
             aiUsed.push(field);

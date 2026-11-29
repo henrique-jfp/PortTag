@@ -884,6 +884,33 @@
   font-size: 13px;
 }
 
+.dashboard .lab-ocr-details {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--admin-border);
+}
+
+.dashboard .lab-ocr-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--admin-muted);
+}
+
+.dashboard .lab-ocr-pre {
+  margin: 8px 0 0;
+  padding: 10px;
+  max-height: 240px;
+  overflow: auto;
+  border-radius: 8px;
+  background: #0f172a;
+  color: #e2e8f0;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .dashboard .lab-suggestions {
   margin-top: 12px;
   padding-top: 10px;

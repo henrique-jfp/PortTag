@@ -16,6 +16,15 @@ import {
   LABEL_LAB_RECIPES,
   type LabelLabRecipe,
 } from "../lib/labelLabRecipes";
+import {
+  compressPackagePhoto,
+  detectDeliveryCompany,
+  extractGenericBarcodeTracking,
+  extractTrackingCode,
+  matchKnownBarcode,
+  preparePackageImage,
+  readPackageCodes,
+} from "../lib/packageLabelOcr";
 import { supabase } from "../lib/supabase";
 
 type Condominium = {
@@ -61,9 +70,14 @@ type Suggestion = {
 type AnalysisFields = {
   recipient_name?: string;
   unit_number?: string;
+  block_name?: string;
   carrier?: string;
   tracking_code?: string;
+  destination_cep?: string;
+  destination_street?: string;
+  destination_number?: string;
   address_status?: string;
+  address_reason?: string;
 };
 
 type AnalysisResult = {
@@ -74,6 +88,10 @@ type AnalysisResult = {
   fields?: AnalysisFields;
   diagnostics?: Record<string, unknown>;
   suggestions?: Suggestion[];
+  barcodeValues?: string[];
+  barcodeTracking?: string;
+  barcodeCarrier?: string;
+  universalMode?: boolean;
 };
 
 type RegressionCase = {
@@ -117,6 +135,7 @@ type PendingImage = {
   name: string;
   imageBase64: string;
   mimeType: string;
+  barcodeValues: string[];
 };
 
 type DraftCase = {
@@ -181,6 +200,8 @@ export function LabelLab() {
   const [audit, setAudit] = useState<AuditEntry[]>([]);
 
   const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
+  const [universalMode, setUniversalMode] = useState(true);
+  const [analyzeProgress, setAnalyzeProgress] = useState("");
   const [results, setResults] = useState<AnalysisResult[]>([]);
   const [selectedSampleId, setSelectedSampleId] = useState("");
   const [previewUrl, setPreviewUrl] = useState("");
@@ -408,29 +429,58 @@ export function LabelLab() {
   }
 
   async function handleFiles(event: ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(event.target.files ?? []).slice(0, 6);
+    const files = Array.from(event.target.files ?? []).slice(0, 24);
     setPageError("");
     setSuccessMessage("");
-    const images: PendingImage[] = [];
-    for (const file of files) {
-      if (file.size > 2_800_000) {
-        setPageError(`${file.name} passa de 2,8 MB.`);
-        continue;
-      }
-      if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
-        setPageError(`${file.name} não é JPEG, PNG ou WEBP.`);
-        continue;
-      }
-      const base64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result ?? ""));
-        reader.onerror = () => reject(new Error(`Não foi possível ler ${file.name}.`));
-        reader.readAsDataURL(file);
-      });
-      images.push({ name: file.name, imageBase64: base64, mimeType: file.type });
-    }
-    setPendingImages(images);
     setResults([]);
+    if (!files.length) {
+      setPendingImages([]);
+      return;
+    }
+
+    setBusyState("prepare");
+    const images: PendingImage[] = [];
+    const errors: string[] = [];
+    try {
+      for (const [index, file] of files.entries()) {
+        setAnalyzeProgress(
+          `Preparando foto ${index + 1} de ${files.length} (compressão + código de barras)...`,
+        );
+        if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+          errors.push(`${file.name} não é JPEG, PNG ou WEBP.`);
+          continue;
+        }
+        try {
+          const compressed = await compressPackagePhoto(file);
+          let barcodeValues: string[] = [];
+          let prepared: Awaited<ReturnType<typeof preparePackageImage>> | null =
+            null;
+          try {
+            prepared = await preparePackageImage(file);
+            barcodeValues = await readPackageCodes(prepared.preview);
+          } catch {
+            barcodeValues = [];
+          } finally {
+            prepared?.dispose();
+          }
+          images.push({
+            name: file.name,
+            imageBase64: `data:image/jpeg;base64,${compressed.base64}`,
+            mimeType: "image/jpeg",
+            barcodeValues,
+          });
+        } catch {
+          errors.push(`Não foi possível preparar ${file.name}.`);
+        }
+      }
+      if (errors.length) {
+        setPageError(errors.join(" "));
+      }
+      setPendingImages(images);
+    } finally {
+      setAnalyzeProgress("");
+      setBusy("");
+    }
   }
 
   async function handleAnalyze(saveSample: boolean) {
@@ -443,39 +493,83 @@ export function LabelLab() {
       return;
     }
     setBusyState("analyze");
+    setResults([]);
+    const batchSize = 6;
+    const allResults: AnalysisResult[] = [];
+    const allSaved: Array<{ index: number; sampleId: string; duplicate: boolean }> = [];
     try {
-      const response = await callAdmin<{
-        results: AnalysisResult[];
-        saved: Array<{ index: number; sampleId: string; duplicate: boolean }>;
-      }>({
-        action: "analyze",
-        images: pendingImages,
-        condominiumId: selectedCondominium.id,
-        expectedAddress: {
-          cep: selectedCondominium.cep ?? "",
-          street: selectedCondominium.street ?? "",
-          address_number: selectedCondominium.address_number ?? "",
-        },
-        saveSample,
-      });
-      setResults(response.results);
-      const savedSamples = (response.saved ?? []).filter((item) => item.sampleId);
-      if (savedSamples.length) {
+      for (let start = 0; start < pendingImages.length; start += batchSize) {
+        const batch = pendingImages.slice(start, start + batchSize);
+        const end = Math.min(start + batch.length, pendingImages.length);
+        setAnalyzeProgress(
+          `Analisando fotos ${start + 1}–${end} de ${pendingImages.length}...`,
+        );
+        const response = await callAdmin<{
+          results: AnalysisResult[];
+          saved: Array<{ index: number; sampleId: string; duplicate: boolean }>;
+        }>({
+          action: "analyze",
+          images: batch.map(({ name, imageBase64, mimeType }) => ({
+            name,
+            imageBase64,
+            mimeType,
+          })),
+          condominiumId: selectedCondominium.id,
+          expectedAddress: universalMode
+            ? { cep: "", street: "", address_number: "" }
+            : {
+                cep: selectedCondominium.cep ?? "",
+                street: selectedCondominium.street ?? "",
+                address_number: selectedCondominium.address_number ?? "",
+              },
+          saveSample,
+        });
+
+        const enriched = response.results.map((item, idx) => {
+          const barcodeValues = batch[idx]?.barcodeValues ?? [];
+          const known = matchKnownBarcode(barcodeValues);
+          const localCode =
+            barcodeValues.map((value) => extractTrackingCode(value)).find(Boolean) ??
+            "";
+          const genericCode = extractGenericBarcodeTracking(barcodeValues);
+          const barcodeTracking = known?.code || localCode || genericCode;
+          const barcodeCarrier =
+            known?.carrier ||
+            (barcodeTracking ? detectDeliveryCompany(barcodeTracking) : "");
+          return {
+            ...item,
+            barcodeValues,
+            barcodeTracking,
+            barcodeCarrier,
+            universalMode,
+          };
+        });
+        allResults.push(...enriched);
+        setResults([...allResults]);
+        for (const savedItem of response.saved ?? []) {
+          if (savedItem.sampleId) allSaved.push(savedItem);
+        }
+      }
+
+      if (allSaved.length) {
         await reloadData();
-        selectSample(savedSamples[0].sampleId);
+        selectSample(allSaved[0].sampleId);
         setDraftCase((current) => ({
           ...current,
-          sampleId: savedSamples[0].sampleId,
+          sampleId: allSaved[0].sampleId,
         }));
         setSuccessMessage(
-          `${savedSamples.length} amostra(s) salva(s) no cofre privado para regressão.`,
+          `${allSaved.length} amostra(s) salva(s) no cofre privado para regressão.`,
         );
       } else {
-        setSuccessMessage("Análise concluída. As fotos não foram guardadas.");
+        setSuccessMessage(
+          `Análise concluída (${allResults.length} foto(s)). As fotos não foram guardadas.`,
+        );
       }
     } catch (error) {
       setPageError(error instanceof Error ? error.message : "Falha na análise.");
     } finally {
+      setAnalyzeProgress("");
       setBusy("");
     }
   }
@@ -964,30 +1058,47 @@ export function LabelLab() {
                 ))}
               </select>
             </label>
-            {selectedCondominium ? (
+            <label className="form-field">
+              <span>
+                <input
+                  type="checkbox"
+                  checked={universalMode}
+                  onChange={(event) => setUniversalMode(event.target.checked)}
+                />{" "}
+                Modo universal (ignorar CEP/endereço do condomínio — focar só na extração)
+              </span>
+            </label>
+            {selectedCondominium && !universalMode ? (
               <p className="lab-hint">
                 Endereço conferido pelo determinístico: {selectedCondominium.street ?? "—"},
                 {" "}
                 {selectedCondominium.address_number ?? "—"} · {selectedCondominium.cep ?? "—"}
               </p>
-            ) : null}
+            ) : (
+              <p className="lab-hint">
+                Modo universal ativo: aceita etiquetas de qualquer CEP, loja ou transportadora sem bloquear por endereço.
+              </p>
+            )}
             <label className="form-field">
-              Fotos da etiqueta (JPEG, PNG ou WEBP · até 2,8 MB cada)
+              Fotos da etiqueta (até 24 fotos por lote · compressão automática + barcode/QR)
               <input
                 type="file"
                 accept="image/jpeg,image/png,image/webp"
                 multiple
+                disabled={busy === "prepare" || busy === "analyze"}
                 onChange={(event) => void handleFiles(event)}
               />
             </label>
-            {pendingImages.length ? (
+            {analyzeProgress ? (
+              <p className="lab-hint">{analyzeProgress}</p>
+            ) : pendingImages.length ? (
               <p className="lab-hint">{pendingImages.length} foto(s) pronta(s) para análise.</p>
             ) : null}
             <div className="form-actions">
               <button
                 className="primary-button"
                 type="button"
-                disabled={busy === "analyze" || !pendingImages.length}
+                disabled={busy === "analyze" || busy === "prepare" || !pendingImages.length}
                 onClick={() => void handleAnalyze(false)}
               >
                 {busy === "analyze" ? "Analisando..." : "Analisar sem guardar"}
@@ -995,7 +1106,7 @@ export function LabelLab() {
               <button
                 className="secondary-button"
                 type="button"
-                disabled={busy === "analyze" || !pendingImages.length}
+                disabled={busy === "analyze" || busy === "prepare" || !pendingImages.length}
                 onClick={() => void handleAnalyze(true)}
               >
                 Analisar e salvar amostra
@@ -1075,30 +1186,83 @@ export function LabelLab() {
                   <>
                     <dl className="lab-field-grid">
                       <div>
-                        <dt>Transportadora</dt>
-                        <dd>{result.fields?.carrier || "—"}</dd>
-                      </div>
-                      <div>
-                        <dt>Rastreio</dt>
-                        <dd>{result.fields?.tracking_code || "—"}</dd>
-                      </div>
-                      <div>
-                        <dt>Unidade</dt>
-                        <dd>{result.fields?.unit_number || "—"}</dd>
-                      </div>
-                      <div>
                         <dt>Destinatário</dt>
                         <dd>{result.fields?.recipient_name || "—"}</dd>
                       </div>
                       <div>
-                        <dt>Endereço</dt>
-                        <dd>{result.fields?.address_status ?? "—"}</dd>
+                        <dt>Bloco</dt>
+                        <dd>{result.fields?.block_name || "—"}</dd>
                       </div>
                       <div>
-                        <dt>Motor</dt>
-                        <dd>{String(result.diagnostics?.engine ?? "—")}</dd>
+                        <dt>Unidade / Apto</dt>
+                        <dd>{result.fields?.unit_number || "—"}</dd>
+                      </div>
+                      <div>
+                        <dt>Transportadora</dt>
+                        <dd>
+                          {result.fields?.carrier ||
+                            result.barcodeCarrier ||
+                            "—"}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Rastreio</dt>
+                        <dd>
+                          {result.fields?.tracking_code
+                            ? result.fields.tracking_code
+                            : result.barcodeTracking
+                              ? `${result.barcodeTracking} (barcode/QR)`
+                              : "—"}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>CEP destino</dt>
+                        <dd>{result.fields?.destination_cep || "—"}</dd>
+                      </div>
+                      <div>
+                        <dt>Logradouro e nº</dt>
+                        <dd>
+                          {[
+                            result.fields?.destination_street,
+                            result.fields?.destination_number,
+                          ]
+                            .filter(Boolean)
+                            .join(", ") || "—"}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Códigos de barras / QR</dt>
+                        <dd>
+                          {result.barcodeValues?.length
+                            ? result.barcodeValues.join(" | ")
+                            : "—"}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Endereço</dt>
+                        <dd>
+                          {result.universalMode
+                            ? "modo universal (ignorado)"
+                            : result.fields?.address_status ?? "—"}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Motor / IA</dt>
+                        <dd>
+                          {String(result.diagnostics?.engine ?? "—")}
+                          {Array.isArray(result.diagnostics?.aiUsed) &&
+                          result.diagnostics.aiUsed.length
+                            ? ` · IA: ${(result.diagnostics.aiUsed as string[]).join(", ")}`
+                            : ""}
+                        </dd>
                       </div>
                     </dl>
+                    {result.ocrText ? (
+                      <details className="lab-ocr-details">
+                        <summary>Ver texto OCR bruto ({result.ocrText.length} caracteres)</summary>
+                        <pre className="lab-ocr-pre">{result.ocrText}</pre>
+                      </details>
+                    ) : null}
                     {result.suggestions?.length ? (
                       <div className="lab-suggestions">
                         <h4>Sugestões de regex</h4>
